@@ -26,7 +26,6 @@ def merge_streaming(graph_files, out_path):
     the temporary graph to free memory.
     """
     merged_graph = nx.Graph()
-
     for f_i,f in enumerate(graph_files):
         print(f"Loading: {f}")
         t0 = time.time()
@@ -34,6 +33,12 @@ def merge_streaming(graph_files, out_path):
             g = pickle.load(handle)
 
         print(f" {f_i}/{len(graph_files)} Loaded in {time.time() - t0:.2f}s, adding edges…")
+
+        if f_i == len(graph_files) - 1:
+            shared = sum(node in merged_graph for node in g)
+            print(f"Assembly nodes with edges: {len(merged_graph):,}")
+            print(f"Alignment nodes: {len(g):,}")
+            print(f"Nodes in both: {shared:,}")
         merged_graph.add_edges_from(g.edges(data=True))
 
         # Free memory from the temporary graph
@@ -84,30 +89,6 @@ if __name__ == "__main__":
     print(f"Git commit hash: {commit_hash}")
 
     print(args)
-    # t0 = time.time()
-
-    # graphs_to_merge = []
-    # for assembly_graph_f in args.graphs_assembly:
-    #     with open(assembly_graph_f, "rb") as picklefile:
-    #         graphs_to_merge.append(pickle.load(picklefile))
-
-    # with open(args.graph_alignment, "rb") as picklefile:
-    #     graphs_to_merge.append(pickle.load(picklefile))
-
-    # t1 = time.time()
-    # print("Graphs loaded in %.2f seconds" % (t1 - t0))
-    # merged_graph = merge_graphs(graphs_to_merge)
-
-    # with open(args.outfile, "wb") as picklefile:
-    #     pickle.dump(merged_graph, picklefile)
-
-    # print(
-    #     "Merged graph has %i(%i) nodes(edges)"
-    #     % (len(merged_graph.nodes()), len(merged_graph.edges()))
-    # )
-    # t2 = time.time()
-    # print("Graphs merged in %.2f seconds" % (t2 - t1))
-
 
     graph_files = args.graphs_assembly + [args.graph_alignment]
 
