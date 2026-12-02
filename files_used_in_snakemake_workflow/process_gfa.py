@@ -242,7 +242,7 @@ if __name__ == "__main__":
     nx_graph_renamed = nx.relabel_nodes(
         nx_graph,
         {
-            node: args.sample + args.separator + cid_originalcontignames_d[node]
+            node: "S"+args.sample + args.separator + cid_originalcontignames_d[node]
             for node in nx_graph.nodes()
         },
     )
