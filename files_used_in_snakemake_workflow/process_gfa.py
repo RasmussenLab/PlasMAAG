@@ -221,7 +221,7 @@ if __name__ == "__main__":
         if not line.startswith("NODE_"):
             continue
         c_id = line
-        c_name = args.sample + args.separator + c_id
+        c_name = "S" + args.sample + args.separator + c_id
         c_length = int(line.split("length_")[1].split("_cov")[0])
         contig_len_d[c_name] = c_length
         if c_length >= args.min_contig_size:
