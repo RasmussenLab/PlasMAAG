@@ -525,7 +525,15 @@ class VAE(_nn.Module):
             + weighed_sse
             + weighed_ab_long_sse
         )
-        loss = (reconstruction_loss + weighed_kld) * weights + _torch.max(
+        per_contig_loss = reconstruction_loss + weighed_kld
+        if weights.ndim == 2:
+            weights = weights.squeeze(1)
+        if per_contig_loss.ndim != 1 or weights.shape != per_contig_loss.shape:
+            raise ValueError(
+                f"Expected one loss and weight per contig, got loss {per_contig_loss.shape} "
+                f"and weights {weights.shape}"
+            )
+        loss = per_contig_loss * weights + _torch.max(
             loss_emb_cat, dim=0
         )[0] * self.gamma
 
