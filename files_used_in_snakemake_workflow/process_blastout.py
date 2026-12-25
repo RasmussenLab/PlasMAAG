@@ -1,10 +1,7 @@
 import argparse
-import os
 import pickle
 
 import networkx as nx
-import numpy as np
-from git_commit import get_git_commit
 
 
 def graph_from_blastout(
@@ -330,10 +327,6 @@ if __name__ == "__main__":
     # Parse the arguments
     args = parser.parse_args()
     print(args)
-
-    ## Print git commit so we can debug
-    commit_hash = get_git_commit(os.path.abspath(__file__))
-    print(f"Git commit hash: {commit_hash}")
 
     with open(args.outfile, "wb") as pkl:
         pickle.dump(

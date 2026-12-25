@@ -9,7 +9,7 @@ dependencies:
   - pip
   - pip:
       - -e ..
-  - snakemake==8.27.1
+  - snakemake==9.27.2
   - samtools==1.18
   - blast==2.15.0
   - networkx==3.4.2

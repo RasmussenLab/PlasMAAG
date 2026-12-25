@@ -1,8 +1,8 @@
 import argparse
-import os
+from pathlib import Path
 
 import numpy as np
-from git_commit import get_git_commit
+from vamb.vambtools import read_clusters
 
 
 
@@ -71,34 +71,31 @@ if __name__ == "__main__":
         help="Threshold set to classify circular contigs as plasmids",
     )
 
-    ## Print git commit so we can debug
-    commit_hash = get_git_commit(os.path.abspath(__file__))
-    print(f"Git commit hash: {commit_hash}")
-
     # Parse the arguments
     args = parser.parse_args()
     ## Load contignames aand lenghts
-    composition = np.load(args.composition, allow_pickle=True)
-    contignames = composition["identifiers"]
-    contiglengths = composition["lengths"]
+    with np.load(args.composition, allow_pickle=True) as composition:
+        contignames = composition["identifiers"]
+        contiglengths = composition["lengths"]
     c_len_d = {c: l for c, l in zip(contignames, contiglengths)}
 
     ## Load contig scores
     c_genomad_d = {}
-    for row in np.loadtxt(args.scores, skiprows=1, dtype=object):
-        contig, org_scr, pla_scr, vir_scr = row
-        c_genomad_d[contig] = {
-            "org": float(org_scr),
-            "pla": float(pla_scr),
-            "vir": float(vir_scr),
-        }
+    with open(args.scores) as scores:
+        next(scores)  # header
+        for row in scores:
+            if not row.strip() or row.startswith("#"):
+                continue
+            contig, org_scr, pla_scr, vir_scr = row.split()
+            c_genomad_d[contig] = {
+                "org": float(org_scr),
+                "pla": float(pla_scr),
+                "vir": float(vir_scr),
+            }
 
     ## Load clusters and define a plasmid, virus, and organism score per cluster
-    clusters_arr = np.loadtxt(args.clusters, skiprows=1, dtype=object)
-    cl_cs_d = {cl: set() for cl in set(clusters_arr[:, 0])}
-    for cl, c in clusters_arr:
-        cl_cs_d[cl].add(c)
-
+    with open(args.clusters) as source:
+        cl_cs_d = read_clusters(source)
 
     cl_genomadscores_d = {}
     thr_circ = min(args.thr_circ, args.thr)
@@ -133,11 +130,6 @@ if __name__ == "__main__":
 
     print("%i contigs with genomad scores" % (len(c_genomad_d.keys())))
 
-    # Precompute the mask array for all contigs that meet the threshold
-    #mask_organism_cluster_contigs = np.zeros(len(c_len_d.keys()), dtype=bool)
-    organism_cluster_contigs = set()
-    virus_cluster_contigs = set()
-
     # Filter clusters that pass the threshold
     below_threshold_clusters = {
         cl: cs
@@ -159,21 +151,9 @@ if __name__ == "__main__":
         if cl_genomadscores_d[cl]["vir"] >= cl_genomadscores_d[cl]["org"]
     }
 
-    # Use numpy's isin function to optimize masking in bulk
-    all_contigs = np.array(list(c_len_d.keys()))
-    organism_contigs = set(
-        c for cs in organism_clusters.values() for c in cs
-    )
-    virus_contigs = set(
-        c for cs in virus_clusters.values() for c in cs
-    )
+    organism_cluster_contigs = {c for cs in organism_clusters.values() for c in cs}
+    virus_cluster_contigs = {c for cs in virus_clusters.values() for c in cs}
 
-    #mask_organism_cluster_contigs = np.isin(all_contigs, list(organism_contigs))
-
-    # Add contigs to the set
-    organism_cluster_contigs.update(organism_contigs)
-    virus_cluster_contigs.update(virus_contigs)
-    
     # Write out clusters above the threshold to the file
     # split plasmid clusters per sample
     split_plasmid_cluster_cs_d = split_clusters_by_sample({cl:cs for cl,cs in cl_cs_d.items() if cl not in below_threshold_clusters},args.sep,"_plas")
@@ -184,51 +164,40 @@ if __name__ == "__main__":
                 f_pla.write(f"{cl}\t{c}\n")
 
     ## Load dflt clusters and extract plasmid contigs
-    dfltclusters_arr = np.loadtxt(args.dflt_cls, skiprows=1, dtype=object)
-    organism_dfltcl_cs_d = {cl+"_org": set() for cl in set(dfltclusters_arr[:, 0])}
-    virus_dfltcl_cs_d = {cl+"_vir": set() for cl in set(dfltclusters_arr[:, 0])}
-
-    for cl, c in dfltclusters_arr:
-        if c in organism_cluster_contigs:
-            organism_dfltcl_cs_d[cl+"_org"].add(c)
-        if c in virus_cluster_contigs:
-            virus_dfltcl_cs_d[cl+"_vir"].add(c)
+    with open(args.dflt_cls) as source:
+        default_clusters = read_clusters(source)
+    organism_dfltcl_cs_d = {
+        cl + "_org": cs & organism_cluster_contigs for cl, cs in default_clusters.items()
+    }
+    virus_dfltcl_cs_d = {
+        cl + "_vir": cs & virus_cluster_contigs for cl, cs in default_clusters.items()
+    }
+    del default_clusters
 
     organism_split_dfltcl_cs_d=split_clusters_by_sample(organism_dfltcl_cs_d,args.sep)
     virus_split_dfltcl_cs_d=split_clusters_by_sample(virus_dfltcl_cs_d,args.sep)
 
-    ## save new clusters: organisms
-    f_nonplasmid_organism_cls = args.dflt_cls.replace(
-        ".tsv",
-        (
-            "_geNomadplasclustercontigs_extracted_thr_%s_thrcirc_%s_organisms.tsv"
-            % (str(args.thr), str(thr_circ))
-        ),
-    ).replace("unsplit","split")
+    # Change only the filename. The user's output directory may contain
+    # "unsplit" or ".tsv" as well.
+    density = Path(args.dflt_cls)
+    prefix = density.stem.replace("unsplit", "split")
+    prefix += f"_geNomadplasclustercontigs_extracted_thr_{args.thr}_thrcirc_{thr_circ}"
 
-    with open(f_nonplasmid_organism_cls, "w") as f:
+    with density.with_name(prefix + "_organisms.tsv").open("w") as f:
         f.write("clustername\tcontigname\n")
         for cl, cs in organism_split_dfltcl_cs_d.items():
             for c in cs:
                 f.write("%s\t%s\n" % (cl, c))
 
-    ## save new clusters: viruses
-    f_nonplasmid_virus_cls = args.dflt_cls.replace(
-        ".tsv",
-        (
-            "_geNomadplasclustercontigs_extracted_thr_%s_thrcirc_%s_virus.tsv"
-            % (str(args.thr), str(thr_circ))
-        ),
-    ).replace("unsplit","split")
-
-    with open(f_nonplasmid_virus_cls, "w") as f:
+    with density.with_name(prefix + "_virus.tsv").open("w") as f:
         f.write("clustername\tcontigname\n")
         for cl, cs in virus_split_dfltcl_cs_d.items():
             for c in cs:
                 f.write("%s\t%s\n" % (cl, c))
 
     ## Write geNomad scores per plasmid candidate cluster
-    with open(args.outp.replace(".tsv", "_gN_scores.tsv"), "w") as f:
+    plasmids = Path(args.outp)
+    with plasmids.with_name(plasmids.stem + "_gN_scores.tsv").open("w") as f:
         f.write(
             "%s\t%s\t%s\t%s\n"
             % ("clustername", "chromosome_score", "plasmid_score", "virus_score")
@@ -296,15 +265,7 @@ if __name__ == "__main__":
             }
 
     ## Write scores
-    f_nonplasmid_cls = args.dflt_cls.replace(
-        ".tsv",
-        (
-            "_geNomadplasclustercontigs_extracted_thr_%s_thrcirc_%s.tsv"
-            % (str(args.thr), str(thr_circ))
-        ),
-    ).replace("unsplit","split")
-
-    with open(f_nonplasmid_cls.replace(".tsv", "_gN_scores.tsv"), "w") as f:
+    with density.with_name(prefix + "_gN_scores.tsv").open("w") as f:
         f.write(
             "%s\t%s\t%s\t%s\n"
             % ("clustername", "chromosome_score", "plasmid_score", "virus_score")

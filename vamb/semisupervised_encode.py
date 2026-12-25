@@ -89,7 +89,6 @@ def kld_gauss(p_mu, p_logstd, q_mu, q_logstd):
 def _make_dataset(
     rpkm, tnf, lengths, batchsize: int = 256, destroy: bool = False, cuda: bool = False
 ):
-    n_workers = 4 if cuda else 1
     dataloader = _encode.make_dataloader(rpkm, tnf, lengths, batchsize, destroy, cuda)
     (
         depthstensor,
@@ -103,7 +102,7 @@ def _make_dataset(
         total_abundance_tensor,
         weightstensor,
         batchsize,
-        n_workers,
+        dataloader.num_workers,
         cuda,
     )
 
@@ -669,7 +668,7 @@ class VAEConcat(_encode.VAE):
             batch_size=data_loader.batch_size,
             shuffle=False,
             drop_last=False,
-            num_workers=1,
+            num_workers=min(1, data_loader.num_workers),
             pin_memory=data_loader.pin_memory,
             collate_fn=data_loader.collate_fn,
         )

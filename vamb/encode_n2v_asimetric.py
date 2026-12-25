@@ -54,7 +54,7 @@ def set_batchsize(
         batch_size=batch_size,
         shuffle=not encode,
         drop_last=not encode,
-        num_workers=1 if encode else data_loader.num_workers,
+        num_workers=min(1, data_loader.num_workers) if encode else data_loader.num_workers,
         pin_memory=data_loader.pin_memory,
     )
 
@@ -226,7 +226,8 @@ def make_dataloader_n2v(
     neighs_masktensor = _torch.from_numpy(neighs_mask)
     indicestensor = _torch.from_numpy(indices)
 
-    n_workers = 4 if cuda else 1
+    # CPU data are already tensors in memory. Avoid a new IPC worker every epoch.
+    n_workers = 4 if cuda else 0
     dataset = _TensorDataset(
         depthstensor,
         tnftensor,

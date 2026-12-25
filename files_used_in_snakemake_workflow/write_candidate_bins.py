@@ -2,7 +2,6 @@ import argparse
 import os
 
 from Bio import SeqIO
-from git_commit import get_git_commit
 import gzip
 import numpy as np 
 
@@ -70,10 +69,6 @@ if __name__ == "__main__":
     )
 
     
-    ## Print git commit so we can debug
-    commit_hash = get_git_commit(os.path.abspath(__file__))
-    print("Git commit hash: " + commit_hash)
-
     # Parse the arguments
     args = parser.parse_args()
     print(args)

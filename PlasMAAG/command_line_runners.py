@@ -1,110 +1,108 @@
-import os
+"""Build a single Snakemake invocation, including any database dependency."""
+
+import json
+import shlex
 import shutil
 import subprocess
+import sysconfig
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import List
 
 import rich_click as click
-from loguru import logger
+
+SOURCE_DIR = Path(__file__).resolve().parent.parent
+if not (SOURCE_DIR / "snakefile.smk").is_file():
+    SOURCE_DIR = Path(sysconfig.get_path("data")) / "share" / "PlasMAAG"
 
 
-class CliRunner:
-    """
-    Class for building and executing command-line commands.
-    """
+def supports_checksum_limit():
+    # Do not start a second Snakemake process just to parse --help.
+    try:
+        return int(version("snakemake").split(".", 1)[0]) >= 9
+    except (PackageNotFoundError, ValueError):
+        # Snakemake might only be installed as an external command on PATH.
+        return False
 
-    dry_run_command = False
 
-    def __init__(self) -> None:
-        self._argument_holder = []
-        self._command_has_been_added = False
+def run_snakemake(
+    snakefile,
+    threads,
+    config,
+    *,
+    target=None,
+    extra=(),
+    dryrun=False,
+    cli_dryrun=False,
+    use_conda=True,
+):
+    executable = shutil.which("snakemake")
+    if not executable and not cli_dryrun:
+        raise click.UsageError(
+            "Could not find snakemake. Activate the PlasMAAG environment."
+        )
+    path = SOURCE_DIR / snakefile
+    if not path.is_file():
+        raise click.UsageError(f"Could not find Snakefile at {path}")
 
-    def add_command_to_run(self, command_to_run):
-        if self._command_has_been_added:
-            raise Exception(
-                f"A command has allready been added: {self._argument_holder[0]}"
-            )
-        self._argument_holder = [command_to_run] + self._argument_holder
-        self._command_has_been_added = True
+    command = [
+        executable or "snakemake",
+        "--snakefile",
+        str(path),
+        "--cores",
+        str(threads),
+    ]
+    if target:
+        command.append(target)
+        # A healthy database is an input-only target. Retry a broken download
+        # even if all of its filenames already exist with zero size.
+        if target == "download_genomad_db":
+            command.append("--force")
+    # Preserve locking and the normal input/parameter change checks. Failed
+    # products must be removed, while interrupted jobs can be retried.
+    command.append("--rerun-incomplete")
+    if supports_checksum_limit() and not any(
+        arg.split("=", 1)[0] == "--max-checksum-file-size" for arg in extra
+    ):
+        command.extend(["--max-checksum-file-size", "0"])
+    if dryrun:
+        command.append("--dry-run")
+    if (
+        use_conda
+        and not dryrun
+        and not {"-n", "--dry-run", "--dryrun"}.intersection(extra)
+    ):
+        command.append("--use-conda")
 
-    def add_arguments(self, arguments: List):
-        self._argument_holder += arguments
-
-    def prettyprint_args(self):
-        [print(x, end=" ") for x in self._argument_holder]
-        print()
-
-    def run(self):
-        if self.dry_run_command:
-            logger.info("Would run:")
-            logger.info(self._argument_holder)
+    # argparse keeps only the last --config. Merge pass-through config entries
+    # with the wrapper's settings, keeping explicit PlasMAAG options authoritative.
+    config_args = []
+    in_config = False
+    for arg in extra:
+        if arg in ("--config", "-C"):
+            in_config = True
+        elif arg.startswith("--config="):
+            config_args.append(arg.split("=", 1)[1])
+        elif in_config and not arg.startswith("-"):
+            config_args.append(arg)
         else:
-            print("Running:")
-            self.prettyprint_args()
-            subprocess.run(self._argument_holder)
-            print("Ran:")
-            self.prettyprint_args()
-
-
-class SnakemakeRunner(CliRunner):
-    """
-    Class to run snakemake workflows from python.
-    """
-
-    output_directory = os.getcwd()
-    _snakemake_path = shutil.which("snakemake")
-    _src_dir = Path(os.path.dirname(os.path.realpath(__file__))).parent
-
-    def __init__(self, snakefile: str = "snakefile.smk"):
-        super().__init__()
-        self._config_options = []
-        self.to_print_while_running_snakemake = None
-        self.add_command_to_run(self._snakemake_path)
-        self.snakefile_path = Path(Path(self._src_dir) / snakefile)
-        self.add_arguments(["--snakefile", self.snakefile_path])
-        self.add_arguments(["--rerun-triggers", "mtime"])
-        self.add_arguments(["--nolock"])
-        self.validate_paths()
-
-    def validate_paths(self):
-        if not self.snakefile_path.exists():
-            raise click.UsageError(
-                f"Could not find snakefile, tried: {self.snakefile_path}"
-            )
-
-        if self._snakemake_path is None:
-            raise click.UsageError(
-                """Could not find snakemake, is it installed?
-See following installation guide: https://snakemake.readthedocs.io/en/stable/getting_started/installation.html"""
-            )
-
-        if shutil.which("mamba") is None:
-            logger.warning(
-                "Could not find mamba installation, is the correct environment activated?"
-            )
-            logger.warning(
-                "Defaulting to use conda to build environments for snakemake, this will be slower"
-            )
-            self.add_arguments(["--conda-frontend", "conda"])
-
-    def add_to_config(self, to_add):
-        self._config_options += [to_add]
-
-    def run(self):
-        # use conda: always
-        self.add_arguments(["--use-conda"])
-        # Always rerun incomplete
-        self.add_arguments(["--rerun-incomplete"])
-        # Always keep incomplete
-        self.add_arguments(["--keep-incomplete"])
-
-        self.add_to_config(f"output_directory={self.output_directory}")
-        # Add config options -- these needs to be passed together to snakemake
-        # eg. --config <arg1> <arg2> Therefore we collect them in the self._config_options variable and
-        # append them at the end
-        self.add_arguments((["--config"] + self._config_options))
-        # Possibility of adding info to snakemake for when it runs
-        if self.to_print_while_running_snakemake is not None:
-            logger.info(self.to_print_while_running_snakemake)
-        # Run snakemake
-        super().run()
+            in_config = False
+            command.append(arg)
+    command.append("--config")
+    command.extend(config_args)
+    # Snakemake interprets --config values as numbers, booleans or YAML.
+    # Leave whitespace around JSON strings so its first pass (strip quotes)
+    # preserves the quotes for YAML, including for numeric paths like "001".
+    for key, value in config.items():
+        encoded = f" {json.dumps(value)} " if isinstance(value, str) else value
+        command.append(f"{key}={encoded}")
+    if cli_dryrun:
+        click.echo(shlex.join(command))
+        return
+    try:
+        subprocess.run(command, check=True)
+    except subprocess.CalledProcessError as exc:
+        code = exc.returncode if exc.returncode > 0 else 128 - exc.returncode
+        click.echo(f"Snakemake failed (exit {code}).", err=True)
+        raise click.exceptions.Exit(code) from exc
+    except OSError as exc:
+        raise click.ClickException(str(exc)) from exc

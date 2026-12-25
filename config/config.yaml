@@ -80,10 +80,6 @@ makeblastdbs:
   threads: 1
   mem_gb: 8
 
-makeblastdbs_all_chunks:
-  threads: 1
-  mem_gb: 8
-
 align_contigs_per_chunk:
   threads: 2
   mem_gb: 9
@@ -112,6 +108,14 @@ extract_neighs_from_n2v_embeddings:
   threads: 10
   mem_gb: 180
 
+vamb_composition:
+  threads: 1
+  mem_gb: 16
+
+vamb_abundance:
+  threads: 16
+  mem_gb: 64
+
 run_contrastive_VAE:
   threads: 16
   mem_gb: 256
@@ -128,6 +132,6 @@ classify_bins_with_geNomad:
   threads: 1
   mem_gb: 12
 
-rule all:
+all:
   threads: 1
-  default_mem_gb: 16
+  mem_gb: 16

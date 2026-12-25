@@ -1,10 +1,7 @@
 import argparse
-import os
 
 import numpy as np
-from git_commit import get_git_commit
 
-import vamb
 
 
 def split_clusters_by_sample(clusters):
@@ -73,10 +70,6 @@ if __name__ == "__main__":
         type=float,
         help="Threshold set to classify circular contigs as plasmids",
     )
-
-    ## Print git commit so we can debug
-    commit_hash = get_git_commit(os.path.abspath(__file__))
-    print(f"Git commit hash: {commit_hash}")
 
     # Parse the arguments
     args = parser.parse_args()

@@ -5,11 +5,9 @@ import pickle
 import time
 import networkx as nx
 import numpy as np
-from git_commit import get_git_commit
 import vamb
 from collections import defaultdict
 import torch
-import networkx as nx
 
 # -----------------------
 # Union-Find Structure
@@ -235,10 +233,6 @@ if __name__ == "__main__":
     # 3. For each contig, define as neighbours the ones that are within a radius
     # 4. For each community of connected contigs, split community if belong to different graph componentnts
 
-    ## Print git commit so we can debug
-    commit_hash = get_git_commit(os.path.abspath(__file__))
-    print(f"Git commit hash: {commit_hash}")
-
     ## Parse arguments
     args = parser.parse_args()
     try:
@@ -266,9 +260,9 @@ if __name__ == "__main__":
     print("Loading contig names...")
     if args.contignames != None:
         ## Load the names of the contigs that will be used for binning BE CAREFUL SINCE HE CONTIGNAMES USUALLY USED ONLY APPLUES FOR MIN CONTIG LEN 2000
-        contignames = np.loadtxt(args.contignames, dtype=object)
+        contignames = np.loadtxt(args.contignames, dtype=object, ndmin=1)
     else:
-        contignames = np.loadtxt(args.contigs_embs, dtype=object)
+        contignames = np.loadtxt(args.contigs_embs, dtype=object, ndmin=1)
 
     print("len of contignames %i" % (len(contignames)))
 
@@ -289,7 +283,7 @@ if __name__ == "__main__":
     c_idx_d = {c: i for i, c in enumerate(contignames)}
 
     # Load the embeddings, and the contigs that are represented in those embeddings
-    contigsembs = np.loadtxt(args.contigs_embs, dtype=object)
+    contigsembs = np.loadtxt(args.contigs_embs, dtype=object, ndmin=1)
     embeddings = np.load(args.embs)["arr_0"]
 
     if len(embeddings) == 0:

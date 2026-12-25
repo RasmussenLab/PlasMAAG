@@ -14,12 +14,63 @@ from vamb import vambtools
 from typing import Optional, TypeVar, Union, IO, Sequence, Iterable
 from pathlib import Path
 from itertools import zip_longest
-import shutil
+import json
+from tempfile import NamedTemporaryFile
+from zipfile import BadZipFile
+
+from loguru import logger
 
 _ncpu = _os.cpu_count()
 DEFAULT_THREADS = 8 if _ncpu is None else _ncpu
 
 A = TypeVar("A", bound="Abundance")
+
+
+def _chunk_key(paths, minid, refhash, mask_length):
+    """Identify the inputs without scanning any BAMs on a retry."""
+    files = []
+    for path in paths:
+        path = Path(path).resolve()
+        stat = path.stat()
+        files.append((str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return json.dumps(
+        [1, files, minid, refhash.hex() if refhash is not None else None, mask_length]
+    )
+
+
+def _read_chunk(path, key, packed_mask, shape, expected_refhash):
+    try:
+        with _np.load(path, allow_pickle=False) as data:
+            if data["key"].item() != key or not _np.array_equal(
+                data["mask"], packed_mask
+            ):
+                return None
+            refhash = bytes.fromhex(data["refhash"].item())
+            if expected_refhash is not None and refhash != expected_refhash:
+                return None
+            matrix = data["matrix"]
+            if matrix.shape != shape or matrix.dtype != _np.float32:
+                return None
+            return matrix, refhash
+    except FileNotFoundError:
+        return None
+    except (BadZipFile, EOFError, KeyError, TypeError, ValueError, OSError):
+        logger.warning("Ignoring damaged abundance checkpoint {}", path)
+        return None
+
+
+def _write_chunk(path, key, packed_mask, matrix, refhash):
+    # Keep only complete checkpoints visible, including after a killed writer.
+    with NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            _np.savez(
+                handle, key=key, mask=packed_mask, matrix=matrix, refhash=refhash.hex()
+            )
+            handle.flush()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 class Abundance:
@@ -65,15 +116,17 @@ class Abundance:
     def load(
         cls: type[A], io: Union[str, Path, IO[bytes]], refhash: Optional[bytes]
     ) -> A:
-        arrs = _np.load(io, allow_pickle=True)
-        if "arr_0" in arrs.keys():
-            return arrs["arr_0"]  # old format
-        abundance = cls(
-            vambtools.validate_input_array(arrs["matrix"]),
-            arrs["samplenames"],
-            arrs["minid"].item(),
-            arrs["refhash"].item(),
-        )
+        with _np.load(io, allow_pickle=True) as arrs:
+            if "arr_0" in arrs.keys():
+                return arrs["arr_0"]  # old format
+            # NumPy's scalar string conversion strips trailing zero bytes.
+            stored = arrs["refhash"]
+            abundance = cls(
+                vambtools.validate_input_array(arrs["matrix"]),
+                arrs["samplenames"],
+                arrs["minid"].item(),
+                stored.tobytes() if stored.dtype.kind == "S" else stored.item(),
+            )
         if refhash is not None:
             vambtools.RefHasher.verify_refhash(
                 abundance.refhash,
@@ -104,7 +157,9 @@ class Abundance:
         minid: Discard any reads with nucleotide identity less than this
         nthreads: Use this number of threads for coverage estimation
         """
-        if minid < 0 or minid > 1:
+        if not paths:
+            raise ValueError("No BAM files passed")
+        if not 0 <= minid <= 1:
             raise ValueError(f"minid must be between 0 and 1, not {minid}")
 
         # Workaround: Currently pycoverm has a bug where it filters contigs when mindid == 0
@@ -159,38 +214,39 @@ class Abundance:
         target_identifiers: Optional[Iterable[str]],
         mask: _np.ndarray,
     ) -> A:
-        _os.makedirs(cache_directory)
-
-        chunks = [
-            (i, min(len(paths), i + nthreads)) for i in range(0, len(paths), nthreads)
-        ]
-        filenames = [
-            _os.path.join(cache_directory, str(i) + ".npz") for i in range(len(chunks))
-        ]
-        assert len(chunks) > 1
-
-        # Load from BAM and store them chunkwise
-        refhash = None
-        for filename, (chunkstart, chunkstop) in zip(filenames, chunks):
-            (matrix, refhash) = cls.run_pycoverm(
-                paths[chunkstart:chunkstop],
-                minid,
-                target_refhash,
-                target_identifiers,
-                mask,
-            )
-            vambtools.write_npz(filename, matrix)
-
-        # Initialize matrix, the load them chunkwise. Delete the temp files when done
+        cache_directory = Path(cache_directory)
+        cache_directory.mkdir(parents=True, exist_ok=True)
+        packed_mask = _np.packbits(mask)
         matrix = _np.empty((mask.sum(), len(paths)), dtype=_np.float32)
-        for filename, (chunkstart, chunkstop) in zip(filenames, chunks):
-            matrix[:, chunkstart:chunkstop] = vambtools.read_npz(filename)
+        checkpoints = []
+
+        for start in range(0, len(paths), nthreads):
+            batch = paths[start : start + nthreads]
+            checkpoint = cache_directory / f"coverage-{start}.npz"
+            checkpoints.append(checkpoint)
+            key = _chunk_key(batch, minid, target_refhash, len(mask))
+            cached = _read_chunk(
+                checkpoint, key, packed_mask, (len(matrix), len(batch)), target_refhash
+            )
+            if cached is None:
+                block, refhash = cls.run_pycoverm(
+                    batch, minid, target_refhash, target_identifiers, mask
+                )
+                _write_chunk(checkpoint, key, packed_mask, block, refhash)
+            else:
+                logger.info("Reusing abundance checkpoint {}", checkpoint)
+                block, refhash = cached
+            matrix[:, start : start + len(batch)] = block
+            del block, cached
+
         vambtools.mask_lower_bits(matrix, 12)
-
-        shutil.rmtree(cache_directory)
-
-        assert refhash is not None
-        return cls(matrix, [str(p) for p in paths], minid, refhash)
+        abundance = cls(matrix, [str(p) for p in paths], minid, refhash)
+        for checkpoint in checkpoints:
+            checkpoint.unlink(missing_ok=True)
+        # The caller may have supplied an existing directory with unrelated files.
+        if not any(cache_directory.iterdir()):
+            cache_directory.rmdir()
+        return abundance
 
     @staticmethod
     def run_pycoverm(

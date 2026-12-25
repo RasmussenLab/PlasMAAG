@@ -50,6 +50,16 @@ class CompositionMetaData:
         self.minlength = minlength
         self.refhash = _vambtools.RefHasher.hash_refnames(identifiers)
 
+    @classmethod
+    def from_npz(cls, arrays):
+        """Load only metadata, without decompressing the composition matrix."""
+        return cls(
+            _vambtools.validate_input_array(arrays["identifiers"]),
+            _vambtools.validate_input_array(arrays["lengths"]),
+            _vambtools.validate_input_array(arrays["mask"]),
+            arrays["minlength"].item(),
+        )
+
     @property
     def nseqs(self) -> int:
         "Number of sequences after filtering"
@@ -115,14 +125,9 @@ class Composition:
 
     @classmethod
     def load(cls, io: Union[str, IO[bytes], Path]):
-        arrs = _np.load(io, allow_pickle=True)
-        metadata = CompositionMetaData(
-            _vambtools.validate_input_array(arrs["identifiers"]),
-            _vambtools.validate_input_array(arrs["lengths"]),
-            _vambtools.validate_input_array(arrs["mask"]),
-            arrs["minlength"].item(),
-        )
-        return cls(metadata, _vambtools.validate_input_array(arrs["matrix"]))
+        with _np.load(io, allow_pickle=True) as arrays:
+            metadata = CompositionMetaData.from_npz(arrays)
+            return cls(metadata, _vambtools.validate_input_array(arrays["matrix"]))
 
     def filter_min_length(self, length: int):
         if length <= self.metadata.minlength:

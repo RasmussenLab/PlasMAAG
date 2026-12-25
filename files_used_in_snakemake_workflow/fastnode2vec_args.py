@@ -7,7 +7,6 @@ import time
 import networkx as nx
 import numpy as np
 from fastnode2vec import Graph, Node2Vec
-from git_commit import get_git_commit
 
 
 def remove_singleton_ccs(graph, binning_contigs):
@@ -44,7 +43,7 @@ def remove_singleton_ccs(graph, binning_contigs):
     return graph
 
 
-def run_n2v(G, emb_n, wl, nw, normalization_scheme, ws, p, q,seed=None):
+def run_n2v(G, emb_n, wl, nw, normalization_scheme, ws, p, q, seed=None, workers=8):
     # Create a node2vec object
     graph = Graph(
         [(u, v, G[u][v][normalization_scheme]) for (u, v) in G.edges()],
@@ -54,7 +53,7 @@ def run_n2v(G, emb_n, wl, nw, normalization_scheme, ws, p, q,seed=None):
     # Node2Vec(graph: fastnode2vec.graph.Graph, dim: int, walk_length: int, window: int, p: float = 1.0, q: float = 1.0, workers: int = 1, batch_walks: Optional[int] = None, use_skipgram: bool = True, seed: Optional[int] = None, **kwargs)
     if seed == None:
         print("Seed not fixed.")
-        n2v = Node2Vec(graph, dim=emb_n, walk_length=wl, window=ws, p=p, q=q, workers=8 )
+        n2v = Node2Vec(graph, dim=emb_n, walk_length=wl, window=ws, p=p, q=q, workers=workers)
     else:
         print("Seed fixed to %.2f, it will be slower."%seed)
         n2v = Node2Vec(graph, dim=emb_n, walk_length=wl, window=ws, p=p, q=q, workers=1, seed=seed )
@@ -91,6 +90,7 @@ if __name__ == "__main__":
         "--nw", dest="nw", required=True, type=int, help="Number of walks"
     )
 
+    parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--ws", dest="ws", required=True, type=int, help="Window size")
 
     parser.add_argument(
@@ -130,10 +130,6 @@ if __name__ == "__main__":
         help="Enable reproducible Node2Vec execution",
 )
 
-    ## Print git commit so we can debug
-    commit_hash = get_git_commit(os.path.abspath(__file__))
-    print(f"Git commit hash: {commit_hash}")
-
     # Parse the arguments
     args = parser.parse_args()
     print(args)
@@ -146,11 +142,8 @@ if __name__ == "__main__":
         G = pickle.load(picklefile)
 
     ## Remove graph components that contain less than 2 binning contigs
-    contignames = np.loadtxt(args.contignames, dtype=object)
+    contignames = np.loadtxt(args.contignames, dtype=object, ndmin=1)
     G_clean = remove_singleton_ccs(G, set(contignames))
-    cc_l = list(nx.connected_components(G_clean))
-    c_cc_map = {c: i for i, cc in enumerate(cc_l) for c in cc}
-    cc_c_map = {i: set([c for c in cc]) for i, cc in enumerate(cc_l)}
 
     if len(G_clean.nodes()) == 0 or len(G_clean.edges()) == 0:
         print("The assembly_alignment_graph does not have enough information for fastn2v to be executed, thus will not be used for binning.")
@@ -199,7 +192,8 @@ if __name__ == "__main__":
             args.ws,
             args.p,
             args.q,
-            seed=1 if args.repro == True else None
+            seed=1 if args.repro else None,
+            workers=args.threads,
         )
 
         t1 = time.time()

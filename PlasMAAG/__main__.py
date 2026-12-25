@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
 
-import sys
-
 import rich_click as click
 from loguru import logger
 
 from PlasMAAG.click_file_types import OneOrMoreSnakemakeArguments, WssFile
-from PlasMAAG.command_line_runners import CliRunner, SnakemakeRunner
-from PlasMAAG.environment import EnvironmentManager
-from PlasMAAG.richclick_options import *
+from PlasMAAG.command_line_runners import run_snakemake
+from PlasMAAG.environment import validate_database
+from PlasMAAG.richclick_options import CONTEXT_SETTINGS
 
 
-@click.command()
+@click.command(context_settings=CONTEXT_SETTINGS)
 @click.option(
     "-r",
     "--reads",
-    help="""\bWhite space separated file containing read pairs. 
+    help="""\bWhite space separated file containing read pairs.
 <Notice the header names are required to be: read1 and read2>
 This file could look like:
 ```
@@ -26,74 +24,55 @@ path/to/sample_2/read1    path/to/sample_2/read2
 Passing in this file means that the pipeline will be run from the start, meaning it will also assemble the reads.
 
 """,
-    type=WssFile(
-        expected_headers=["read1", "read2"],
-        none_file_columns=[],
-    ),
+    type=WssFile("read_file"),
 )
 @click.option(
     "-a",
     "--reads_and_assembly_dir",
-    help=f"""\bWhite space separated file containing read pairs and paths to Spades output assembly directories.
+    help="""\bWhite space separated file containing read pairs and paths to Spades output assembly directories.
 <Notice the header names are required to be: read1, read2 and assembly_dir>
-This file could look like:  
+This file could look like:
 ```
 read1                  read2                  assembly_dir
 path/sample_1/read1    path/sample_1/read2    path/sample_1/Spades_dir
 path/sample_2/read1    path/sample_2/read2    path/sample_2/Spades_dir
 ```
-Passing in this file means that the pipeline will not assemble the reads but run everything after the assembly step. 
+Passing in this file means that the pipeline will not assemble the reads but run everything after the assembly step.
         """,
-    type=WssFile(
-        expected_headers=[
-            "read1",
-            "read2",
-            "assembly_dir",
-        ],
-        spades_column="assembly_dir",
-    ),
+    type=WssFile("read_assembly_dir"),
 )
 @click.option(
     "-c",
     "--reads_and_contigs",
-    help=f"""\bWhite space separated file containing read pairs and paths to megahit assembled contigs.
+    help="""\bWhite space separated file containing read pairs and paths to megahit assembled contigs.
 <Notice the header names are required to be: read1, read2 and contigs>
-This file could look like:  
+This file could look like:
 ```
 read1                  read2                  contigs
 path/sample_1/read1    path/sample_1/read2    path/sample_1/final.contigs.fa
 path/sample_2/read1    path/sample_2/read2    path/sample_2/final.contigs.fa
 ```
-Passing in this file means that the pipeline will not assemble the reads but run everything after the assembly step. 
+Passing in this file means that the pipeline will not assemble the reads but run everything after the assembly step.
         """,
-    type=WssFile(
-        expected_headers=[
-            "read1",
-            "read2",
-            "contigs",
-        ],
-        none_file_columns=[],
-        
-    ),
+    type=WssFile("read_contig"),
 )
 @click.option(
     "-t",
     "--threads",
     help="Number of threads to run the application with",
-    show_default=True,
-    type=int,
+    type=click.IntRange(min=1),
 )
 @click.option(
     "-o",
     "--output",
     help="Output directory for the files produced by the pipeline",
-    type=click.Path(exists=False),
+    type=click.Path(file_okay=False, writable=True),
 )
 @click.option(
     "-d",
     "--genomad_db",
     help="Path to the genomad database, if it's already installed",
-    type=click.Path(exists=False),
+    type=click.Path(exists=True, file_okay=False),
 )
 @click.option(
     "-e",
@@ -112,6 +91,11 @@ Passing in this file means that the pipeline will not assemble the reads but run
     "--cli_dryrun",
     help="Run a dryrun for the cli interface. Showing the commands which would be run from the cli interface",
     is_flag=True,
+)
+@click.option(
+    "--no-conda",
+    is_flag=True,
+    help="Use tools already on PATH instead of creating per-rule Conda environments.",
 )
 @click.option(
     "-s",
@@ -135,7 +119,8 @@ def main(
     snakemake_arguments,
     genomad_db,
     vamb_arguments,
-    reads_and_contigs
+    reads_and_contigs,
+    no_conda,
 ):
     """
     \bPlasMAAG is a tool to recover plasmids and organisms from metagenomic samples.
@@ -145,100 +130,48 @@ def main(
     For Quick Start please see the README: https://github.com/RasmussenLab/PlasMAAG
     """
 
-    if cli_dryrun:
-        # Default is False
-        CliRunner.dry_run_command = True
-
-    environment_manager = EnvironmentManager()
-
+    config = {}
     if genomad_db is not None:
-        environment_manager._genomad_db_exist = True
+        try:
+            validate_database(genomad_db)
+        except (ValueError, OSError) as exc:
+            raise click.BadParameter(str(exc), param_hint="--genomad_db") from exc
+        config["genomad_database"] = genomad_db
 
-    # Set up the environment
-    if setup_env and not dryrun:
-        environment_manager.setup_environment()
-        sys.exit()
-
-    if output is None:
-        raise click.BadParameter(
-            "--output is required",
-        )
-
-    if threads is None:
-        raise click.BadParameter(
-            "--threads is a required argument",
-        )
-
-    if reads_and_assembly_dir is not None and reads is not None and reads_and_contigs is not None:
-        raise click.BadParameter(
-            "All --reads_and_assembly, --reads, and --reads_and_contigs, are used, only use one of them",
-        )
-    if reads_and_assembly_dir is not None and reads is not None :
-        raise click.BadParameter(
-            "Both --reads_and_assembly and --reads are used, only use one of them",
-        )
-
-    if reads_and_assembly_dir is not None and reads_and_contigs is not None :
-        raise click.BadParameter(
-            "Both --reads_and_assembly and --reads_and_contigs are used, only use one of them",
-        )
-    if reads_and_contigs is not None and reads is not None :
-        raise click.BadParameter(
-            "Both --reads_and_contigs, --reads, and --reads_and_contigs, are used, only use one of them",
-        )
-
-    if reads_and_assembly_dir is None and reads is None and reads_and_contigs is None:
-        raise click.BadParameter(
-            "Neither --reads_and_assembly, --reads_and_contigs and --reads are used, please define one of them",
-        )
-
-    # Check if the environment is setup correctly, if not set it up
-    if not environment_manager.check_if_everything_is_setup() and not dryrun:
-        environment_manager.setup_environment()
-
-    if reads_and_contigs is None:
-        snakemake_runner = SnakemakeRunner(snakefile="snakefile.smk")
+    if setup_env:
+        if genomad_db is not None:
+            logger.info("Using the supplied database at {}", genomad_db)
+            return
+        config["should_install_genomad"] = True
     else:
-        snakemake_runner = SnakemakeRunner(snakefile="snakefile_megahit.smk")
+        if output is None or threads is None:
+            raise click.UsageError("Both --output and --threads are required.")
+        inputs = {
+            "read_file": reads,
+            "read_assembly_dir": reads_and_assembly_dir,
+            "read_contig": reads_and_contigs,
+        }
+        selected = {key: value for key, value in inputs.items() if value is not None}
+        if len(selected) != 1:
+            raise click.UsageError(
+                "Specify exactly one of --reads, --reads_and_assembly_dir or --reads_and_contigs."
+            )
+        config.update(selected)
+        config["output_directory"] = output
+        if vamb_arguments is not None:
+            config["vamb_arguments"] = vamb_arguments
 
-    snakemake_runner.add_arguments(["-c", str(threads)])
-    snakemake_runner.add_arguments(["-p"]) # Print out verbose information about snakemake run
+    run_snakemake(
+        "snakefile_megahit.smk" if "read_contig" in config else "snakefile.smk",
+        threads or 1,
+        config,
+        target="download_genomad_db" if setup_env else None,
+        extra=snakemake_arguments or (),
+        dryrun=dryrun,
+        cli_dryrun=cli_dryrun,
+        use_conda=not no_conda,
+    )
 
-    if vamb_arguments is not None:
-        snakemake_runner.add_to_config(f"vamb_arguments={vamb_arguments}")
-
-    if genomad_db is not None:
-        logger.info(f"Setting genomad database path to {genomad_db}")
-        snakemake_runner.add_to_config(f"genomad_database={genomad_db}")
-
-    if snakemake_arguments is not None:
-        logger.info(f"Expanding snakemake arguments with: {snakemake_arguments}")
-        snakemake_runner.add_arguments(snakemake_arguments)
-
-    # Set output directory
-    snakemake_runner.output_directory = output
-
-    # Run the pipeline from the reads, meaning the pipeline will assemble the reads beforehand
-    if reads is not None:
-        snakemake_runner.add_to_config(f"read_file={reads}")
-        snakemake_runner.to_print_while_running_snakemake = (
-            f"Running snakemake with {threads} thread(s), from paired reads"
-        )
-
-    # Run the pipeline from the reads and the assembly graphs
-    if reads_and_assembly_dir is not None:
-        snakemake_runner.add_to_config(f"read_assembly_dir={reads_and_assembly_dir}")
-        snakemake_runner.to_print_while_running_snakemake = f"Running snakemake with {threads} thread(s), from paired reads and assembly graph"
-
-    # Run the pipeline from the reads and the contigs
-    if reads_and_contigs is not None:
-        snakemake_runner.add_to_config(f"read_contig={reads_and_contigs}")
-        snakemake_runner.to_print_while_running_snakemake = f"Running snakemake with {threads} thread(s), from paired reads and assembled contigs"
-
-    if dryrun:
-        snakemake_runner.add_arguments(["-n"])
-
-    snakemake_runner.run()
 
 if __name__ == "__main__":
     main()
