@@ -2,37 +2,12 @@
 Documentation: https://github.com/RasmussenLab/vamb/
 """
 
-# TODO: Pyhmmer is compiled with -funsafe-math-optimizations, which toggles some
-# flag in the CPU controlling float subnormal behaviour.
-# This causes a warning in NumPy.
-# This is not an issue in Vamb (I think), so we silence the warning here as a
-# temporary fix.
-# See https://github.com/althonos/pyhmmer/issues/71
 import warnings
+from importlib import import_module
+from importlib.metadata import version
 
+# Pyhmmer may change CPU handling of subnormal numbers before NumPy starts.
 warnings.filterwarnings("ignore", category=UserWarning, module="numpy")
-
-from . import vambtools
-from . import parsebam
-from . import parsecontigs
-from . import parsemarkers
-from . import taxonomy
-from . import cluster
-# from . import cluster_contr_vamb
-from . import encode
-from . import aamb_encode
-from . import semisupervised_encode
-from . import hloss_misc
-from . import taxvamb_encode
-from . import reclustering
-
-from importlib.metadata import version as get_version
-from . import encode_n2v_asimetric
-from . import git_commit
-from loguru import logger
-
-__version_str__ = get_version("PlasMAAG")
-logger.remove()
 
 __all__ = [
     "vambtools",
@@ -41,7 +16,6 @@ __all__ = [
     "parsemarkers",
     "taxonomy",
     "cluster",
-    "cluster_contr_vamb"
     "encode",
     "aamb_encode",
     "semisupervised_encode",
@@ -49,5 +23,18 @@ __all__ = [
     "hloss_misc",
     "reclustering",
     "encode_n2v_asimetric",
-    "git_commit"
+    "git_commit",
 ]
+
+
+def __getattr__(name):
+    # Keep the vamb.module API without importing Torch, sklearn and the marker
+    # libraries for a file conversion or a single matrix preprocessing job.
+    if name == "__version_str__":
+        value = version("PlasMAAG")
+    elif name in __all__:
+        value = import_module(f".{name}", __name__)
+    else:
+        raise AttributeError(name)
+    globals()[name] = value
+    return value

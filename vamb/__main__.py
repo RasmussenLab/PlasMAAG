@@ -1,11 +1,23 @@
 #!/usr/bin/env python3
 
-# More imports below, but the user's choice of processors must be parsed before
-# numpy can be imported.
+import os
+import sys
+
+_ncpu = os.cpu_count()
+DEFAULT_THREADS = 8 if _ncpu is None else min(_ncpu, 8)
+
+# This is the smallest number of sequences that can be accepted.
+# A smaller number than this cause issues either during normalization of the Abundance
+# object, or causes PyTorch to throw dimension errors, as singleton dimensions
+# are treated differently.
+MINIMUM_SEQS = 2
+
+# Respect thread limits set by a scheduler before importing NumPy or Torch.
+for variable in ("MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "OMP_NUM_THREADS"):
+    os.environ.setdefault(variable, str(DEFAULT_THREADS))
+
 import vamb
 import numpy as np
-import sys
-import os
 import argparse
 import torch
 import time
@@ -20,21 +32,6 @@ from functools import partial
 from loguru import logger
 import datetime
 import networkx as nx
-
-_ncpu = os.cpu_count()
-DEFAULT_THREADS = 8 if _ncpu is None else min(_ncpu, 8)
-
-# This is the smallest number of sequences that can be accepted.
-# A smaller number than this cause issues either during normalization of the Abundance
-# object, or causes PyTorch to throw dimension errors, as singleton dimensions
-# are treated differently.
-MINIMUM_SEQS = 2
-
-# These MUST be set before importing numpy
-# I know this is a shitty hack, see https://github.com/numpy/numpy/issues/11826
-os.environ["MKL_NUM_THREADS"] = str(DEFAULT_THREADS)
-os.environ["NUMEXPR_NUM_THREADS"] = str(DEFAULT_THREADS)
-os.environ["OMP_NUM_THREADS"] = str(DEFAULT_THREADS)
 
 # Append vamb to sys.path to allow vamb import even if vamb was not installed
 # using pip
@@ -432,6 +429,7 @@ class GeneralOptions:
             not typeasserted(args.norefcheck, bool),
             typeasserted(args.seed, int),
             typeasserted(args.cuda, bool),
+            allow_existing_outdir=getattr(args, "allow_existing_outdir", False),
         )
 
     def __init__(
@@ -442,9 +440,10 @@ class GeneralOptions:
         refcheck: bool,
         seed: int,
         cuda: bool,
+        *,
+        allow_existing_outdir: bool = False,
     ):
-        # Outdir does not exist
-        if out_dir.exists():
+        if out_dir.exists() and not (allow_existing_outdir and out_dir.is_dir()):
             raise FileExistsError(out_dir)
 
         # Outdir is in an existing parent dir
@@ -1647,18 +1646,22 @@ def cluster_and_write_clusters(
     logger.info(f"\tUse CUDA for clustering: {vamb_options.cuda}")
     logger.info(f"\tBinsplitter: {binsplitter.splitter}")
 
-    cluster_generator = vamb.cluster.ClusterGenerator( #vamb.cluster_contr_vamb.ClusterGenerator(
-        latent,
-        sequence_lens,  # type:ignore
-        windowsize=cluster_options.window_size,
-        minsuccesses=cluster_options.min_successes,
-        destroy=True,
-        normalized=False,
-        cuda=vamb_options.cuda,
-        rng_seed=vamb_options.seed,
-    )
-    # This also works correctly when max_clusters is None
-    clusters = itertools.islice(cluster_generator, cluster_options.max_clusters)
+    # The density pass can be empty when every row has been assigned.
+    # Write fresh headers in that case without constructing an empty generator.
+    clusters = ()
+    if len(latent):
+        cluster_generator = vamb.cluster.ClusterGenerator(
+            latent,
+            sequence_lens,  # type:ignore
+            windowsize=cluster_options.window_size,
+            minsuccesses=cluster_options.min_successes,
+            destroy=True,
+            normalized=False,
+            cuda=vamb_options.cuda,
+            rng_seed=vamb_options.seed,
+        )
+        # This also works correctly when max_clusters is None
+        clusters = itertools.islice(cluster_generator, cluster_options.max_clusters)
     cluster_dict: dict[str, set[str]] = dict()
 
     # Write the cluster metadata to file
@@ -2543,9 +2546,9 @@ def run_bin_contr_vamb(
         data_loader,
         neighs_object_after_dataloader,
     ) = vamb.encode_n2v_asimetric.make_dataloader_n2v(
-        abundance.matrix.astype(np.float32),
-        composition.matrix.astype(np.float32),
-        neighs_mask.astype(np.float32),
+        abundance.matrix.astype(np.float32, copy=False),
+        composition.matrix.astype(np.float32, copy=False),
+        neighs_mask.astype(np.float32, copy=False),
         neighs_object,
         composition.metadata.lengths,
         256,  # dummy value - we change this before using the actual loader
@@ -2618,7 +2621,10 @@ def run_bin_contr_vamb(
 
     logger.info("3. Remove edges from large bins if cosine distance larger than %s"%(str(opt.neighs.max_neighs_r)))
     
-    neighs_clean_lat_updated = np.array(neighs_clean_lat_updated,dtype=object)
+    # Keep a 1-D array of lists even when all lists have the same length.
+    neighbour_lists = np.empty(len(neighs_clean_lat_updated), dtype=object)
+    neighbour_lists[:] = neighs_clean_lat_updated
+    neighs_clean_lat_updated = neighbour_lists
     list_radius_clustering=[0.2,0.15,0.1,0.05,0.04,0.03,0.02,0.01,0.001,0.0001]
     c_idx_d = { c:i for i,c in enumerate(comp_metadata.identifiers)}
 
@@ -2684,32 +2690,29 @@ def run_bin_contr_vamb(
         "\tClustering remaining contigs not within a radius distance from within_radius_merged_hoods_0.01 members"
     )
 
+    remaining = ~(looner_mask | contigs_in_latent_communities_mask)
     cls_outside_coms_density_cs_d = cluster_and_write_clusters(
         opt.common.general,
         opt.common.clustering,
         opt.common.output.binsplitter,
         str(opt.common.general.out_dir.joinpath("tmp/vae_clusters_outside_communities_density")),
-        latent.copy()[
-            ~(looner_mask | contigs_in_latent_communities_mask)
-        ],
-        comp_metadata.identifiers[
-            ~(looner_mask | contigs_in_latent_communities_mask)
-        ],  # type:ignore
-        comp_metadata.lengths[
-            ~(looner_mask | contigs_in_latent_communities_mask)
-        ],  # type:ignore
+        latent[remaining],
+        comp_metadata.identifiers[remaining],
+        comp_metadata.lengths[remaining],
     )
-    
-    # merge the within and outside clusters and ensure tehre are not repeats and missing contigs
-    merged_cl_cs_d = _hood_cs_d.copy()
 
+    merged_cl_cs_d = {**_hood_cs_d, **cls_outside_coms_density_cs_d}
+    # Rebuilding a graph from edges drops isolated nodes. They were also
+    # excluded from the density pass, so restore their singleton assignments.
+    for i in np.flatnonzero(looner_mask & ~contigs_in_latent_communities_mask):
+        merged_cl_cs_d[f"looner_{i}"] = {comp_metadata.identifiers[i]}
 
-    for cl,cs in cls_outside_coms_density_cs_d.items():
-        merged_cl_cs_d[cl] = cs
-
-    assert len(np.sum(set([c for cs in merged_cl_cs_d.values() for c in cs]))) == len(
-        comp_metadata.identifiers
-    )
+    assigned = {c for cs in merged_cl_cs_d.values() for c in cs}
+    if len(assigned) != sum(map(len, merged_cl_cs_d.values())):
+        raise ValueError("Multiple clusters assigned to the same contig")
+    if opt.common.clustering.max_clusters is None and len(assigned) != comp_metadata.nseqs:
+        raise ValueError(f"Assigned {len(assigned)} of {comp_metadata.nseqs} contigs")
+    del assigned
     # save clusters within margins and outside margins
 
     write_clusters(
@@ -2826,77 +2829,28 @@ def cluster_hoods_based(
                 latent_communities_g.add_edge(contignames[i],contignames[neigh_idx])
     logger.info("%i neighs added based on latent distances"%lat_neighs_added)
         
-    ## For each cluster only composed by contigs from different samples, i.e. there is only one contig from each sample present in the cluster,
-    ## remove those clusters since no graph information is used.
-    latent_communities_cs_d_NOT_CLEAN = {
-        "nneighs_%i" % i if len(cs) > 1 else "looner_%i"%i: cs
-        for i, cs in enumerate(nx.connected_components(latent_communities_g))
-    }
-    logger.info(
-        "Neighbourhoods before removing only intersample hoods: %i" % (len([cl for cl in latent_communities_cs_d_NOT_CLEAN.keys() if cl.startswith("nneighs_")]))
-    )
-
-
+    # The graph is local to this function. Collect the retained components
+    # directly, without testing every pair of nodes for an edge to remove.
     latent_communities_cs_d = {}
-    neighs_to_split = []
-    for i,cs in enumerate(nx.connected_components(latent_communities_g)):
-        if len(cs) == 1:
-            latent_communities_cs_d["looner_%i"%i]=cs
+    retained = set()
+    n_groups = 0
+    for i, members in enumerate(nx.connected_components(latent_communities_g)):
+        if len(members) == 1:
+            latent_communities_cs_d[f"looner_{i}"] = members
             continue
-        samples_hood = set( [c.split(binsplit_separator)[0] for c in cs])
-        if len(samples_hood) == len(cs):
-            neighs_to_split.append(cs)
+        samples = {name.split(binsplit_separator)[0] for name in members}
+        if len(samples) == len(members):
             continue
-        latent_communities_cs_d["nneighs_%i"%i]=cs
-    
-    edges_to_remove=[]
-    
-    for cs in neighs_to_split:
-        c_seen = set()
-        for c_i in cs:
-            c_seen.add(c_i)
-            for c_j in cs-c_seen:
-                if (c_i,c_j) in latent_communities_g.edges():
-                    edges_to_remove.append((c_i,c_j))
-    
-    nodes_to_remove=set()
-    latent_communities_g.remove_edges_from(edges_to_remove)
-    for c in latent_communities_g.nodes():
-        if len(latent_communities_g.edges(c)) == 0:
-            nodes_to_remove.add(c)
-    
-    
-    latent_communities_g.remove_nodes_from(nodes_to_remove)
+        latent_communities_cs_d[f"nneighs_{i}"] = members
+        retained.update(members)
+        n_groups += 1
 
-    logger.info("%i (%i) edges (nodes) have been removed since they were part of clusters containing only intersample contigs"%(len(edges_to_remove),len(nodes_to_remove)))
-    logger.info(
-        "Neighbourhoods after removing only intersample hoods: %i" % (len([cl for cl in latent_communities_cs_d.keys() if cl.startswith("nneighs_")]))
+    contigs_in_latent_communities_mask = np.fromiter(
+        (name in retained for name in contignames), dtype=bool, count=len(contignames)
     )
-
-
-
-    contigs_in_withinradiusclusters_n = np.sum([len(cs) for cs in latent_communities_cs_d.values() if len(cs) > 1 ])
-    logger.info(
-        "Contigs in within neighbourhoods radius clusters: %i"
-        % contigs_in_withinradiusclusters_n
-    )
-    cluster_with_more_contigs = max(latent_communities_cs_d, key=lambda k : len(latent_communities_cs_d[k]) )
-    
-    n_contigs_max_cluster = len(latent_communities_cs_d[cluster_with_more_contigs])
-    
-#    logger.info("Removing within neighbourhoods radius cluster with more aggregated contigs %i"%n_contigs_max_cluster)
-#    latent_communities_g.remove_nodes_from([c  for c in latent_communities_cs_d[cluster_with_more_contigs]])
-#    del latent_communities_cs_d[cluster_with_more_contigs]
-    contigs_in_latent_communities_mask= np.array([ 1 if c in latent_communities_g.nodes() else 0  for c in contignames ],dtype=bool)
-    logger.info(
-        "Looner contigs: %i"
-        % np.sum(looner_mask)
-    )
-
-    logger.info(
-        "Aggregated neighbourhoods: %i" % (len([cl for cl in latent_communities_cs_d.keys() if cl.startswith("nneighs_")]))
-    )
-
+    logger.info("Contigs in within neighbourhoods radius clusters: {}", len(retained))
+    logger.info("Looner contigs: {}", looner_mask.sum())
+    logger.info("Aggregated neighbourhoods: {}", n_groups)
     return latent_communities_cs_d,looner_mask,contigs_in_latent_communities_mask,neighs
 
     
@@ -3527,6 +3481,7 @@ def main():
     vamb bin default --outdir out --fasta my_contigs.fna --bamdir bam_dir
 
     Find the latest updates and documentation at https://github.com/RasmussenLab/vamb"""
+    logger.remove()
     logger.add(sys.stderr, format=format_log)
 
     parser = argparse.ArgumentParser(
@@ -3626,6 +3581,7 @@ Required arguments: Outdir, taxonomy, at least one composition input and at leas
 
     contr_vae_parser = subparsers_model.add_parser(
         CONTR_VAMB,
+        usage="%(prog)s [options]",
         help="""
         Variational Autoencoder binner that besides coabundances and TNF also applies 
         a contrastive effect to integrate non-uniform genome features into the latent representations,
@@ -3634,6 +3590,11 @@ Required arguments: Outdir, taxonomy, at least one composition input and at leas
         add_help=False,
     )
     add_general_arguments(contr_vae_parser)
+    contr_vae_parser.add_argument(
+        "--allow-existing-outdir",
+        action="store_true",
+        help="Allow training to write into an existing workflow output directory.",
+    )
     add_composition_arguments(contr_vae_parser)
     add_abundance_arguments(contr_vae_parser)
     add_bin_output_arguments(contr_vae_parser)

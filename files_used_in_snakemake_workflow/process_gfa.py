@@ -1,13 +1,11 @@
 import argparse
-import os
 import pickle
 import re
 import time
-from collections import Counter, defaultdict
+from collections import defaultdict
 
 import networkx as nx
 import numpy as np
-from git_commit import get_git_commit
 
 
 def load_gfa(contigs_file: str, gfa_file: str):
@@ -194,10 +192,6 @@ if __name__ == "__main__":
 
     # Parse the arguments
     args = parser.parse_args()
-
-    ## Print git commit so we can debug
-    commit_hash = get_git_commit(os.path.abspath(__file__))
-    print(f"Git commit hash: {commit_hash}")
 
     print(args)
     t0 = time.time()

@@ -72,10 +72,13 @@ im/a/path/to/sample_1/read1    im/a/path/to/sample_1/read2   path/sample_1/MEGAH
 im/a/path/to/sample_2/read1    im/a/path/to/sample_2/read2   path/sample_2/MEGAHIT_output/final.contigs.fa          
 ```
  :heavy_exclamation_mark: Notice the header names are required to be: read1, read2 and contigs  
- :heavy_exclamation_mark: If you installed a previous version of PlasMAAG, you will have to update PlasMAAG to make it applicable to MEGAHIT outputs. To do so:
- ```
-cd PlasMAAG # go to PlasMAAG repository
-git pull # update PlasMAAG latest changes
+
+To update an existing environment after pulling changes, run the following from
+the repository root. The environment file pins Snakemake 9.27.2.
+
+```bash
+conda env update -n PlasMAAG --file envs/PlasMAAG.yaml
+conda activate PlasMAAG
 ```
 
 If you would like to run PlasMAAG with the output of another assembler, please open an issue, we are happy to look into it!
@@ -87,25 +90,64 @@ If interested in executing a testrun of PlasMAAG, please check the section ["Run
 
 We also created a [page](https://github.com/RasmussenLab/PlasMAAG/blob/main/reproducibility.md) with instructions to reproduce some of the main results from PlasMAAG publication.
 
+## Previewing and resuming runs
+
+Use one input mode and a positive thread count. Paths in the sample table
+are relative to the directory where you launch PlasMAAG. Put double quotes
+around paths containing whitespace or a literal `#`. Keep the header
+and sample order stable. The sample IDs are derived from the row numbers.
+
+- Add `-nn` (`--cli_dryrun`) to validate the table and print the command without starting Snakemake.
+- Add `-n` (`--dryrun`) to inspect the job plan without downloading the database or creating Conda environments. The exact list of chunk pairs becomes available after chunking.
+- Use `--no-conda` for execution only if all the external tools and Python dependencies are already on your PATH or in the active environment.
+- Add `-s '--keep-going'` to let independent jobs finish when a job fails. The command still returns a nonzero exit status.
+
+After a failure, **rerun the original command from the same working directory**
+with the same `--output`. Keep both `.snakemake/` in the working directory and
+`intermidiate_files/` in the output directory. The spelling is retained for
+compatibility. Snakemake locks the working directory against conflicting jobs
+and retries incomplete products. An upgrade that changes rules or dependencies
+can cause a one-time rebuild. Use `-n` to inspect the plan first.
+
+Completed chunk pairs can be reused independently. Vamb stores composition and
+abundance separately, so training can restart using both files. An interrupted
+multi-batch abundance calculation also keeps completed batches until it succeeds.
+Training restarts from the first epoch. geNomad keeps its own intermediate files
+for retries, which uses extra disk space. A change of database forces a restart
+of that step.
+
+With the supplied Snakemake 9 environment, the wrapper sets
+`--max-checksum-file-size 0` to skip content checksums for nonempty local input
+files. Snakemake still checks file timestamps, input paths, parameters, rule code
+and software environments. Preserve accurate modification times when updating
+inputs. Touching a file can trigger a rebuild even if its contents are identical.
+To allow small-file checksums, pass `-s '--max-checksum-file-size 1MB'`.
+Snakemake 8.27.1 uses its built-in checksum policy. Vamb's reference name
+checks remain enabled by default.
+
 ## Output files
-The program produces three directories in the output directory choosen
+
+The output directory contains the following files and directories.
+
+```text
+<output_directory>/
+├── benchmark/
+├── intermidiate_files/
+├── log/
+└── results/
+    ├── candidate_plasmids/
+    ├── candidate_genomes/
+    ├── candidate_virus/
+    ├── candidate_plasmids.tsv
+    ├── candidate_genomes.tsv
+    ├── candidate_virus.tsv
+    ├── plasmid_scores.tsv
+    └── virus_genomes_scores.tsv
 ```
-< output directory >
-├── intermidiate_files
-├── log
-└── results
-```
-The *results* directory contains:
-````
-results
-├── candidate_plasmids/ : A directory containing the the candidate plasmids
-├── candidate_genomes/ : A directory containing the candidate chromosomes
-├── candidate_virus/ : A directory containing the candidate viruses
-├── candidate_plasmids.tsv : An overview of which contigs are binned together as candidate plasmids
-├── candidate_genomes.tsv : An overview of which contigs are binned together as candidate chromosomes
-├── candidate_virus.tsv : An overview of which contigs are binned together as candidate viruses
-└── scores.tsv : The aggregated scores for each cluster 
-````
+
+Keep personal files outside the generated candidate directories. Snakemake
+can replace those directories when regenerating results.
+
 The `candidate_plasmids.tsv`, `candidate_genomes.tsv` and `candidate_virus.tsv` files are formatted as:
 ````
 clustername     contigname
@@ -149,14 +191,20 @@ candidate_genomes.tsv # The candidate chromosomes
 candidate_virus.tsv # The candidate viruses
 candidate_plasmids # Directory with the candidate plasmids fasta files
 candidate_genomes # Directory with the candidate chromosomes fasta files
-candidate_viruses # Directory with the candidate virus fasta files
+candidate_virus # Directory with the candidate virus fasta files
 plasmid_scores.tsv # The aggregated scores for each plasmid cluster
-virus_organism_scores.tsv # The aggregated scores for each organism and virus cluster
+virus_genomes_scores.tsv # The aggregated scores for each organism and virus cluster
 ```
 
 ## Advanced
 ### Using an already downloaded geNomad database
-To use an already downloaded database, pass in a path to the genomad database with the ``` --genomad_db ``` argument
+Use `--genomad_db <path>` (or `-d <path>`) for the directory containing
+the nonempty `genomad_db` and `version.txt` files. PlasMAAG checks their
+presence and size. The standard installation downloads a missing database
+automatically to `genomad_db/genomad_db/` in the checkout. For a wheel install
+the default is `$XDG_CACHE_HOME/PlasMAAG/genomad_db/`, with `~/.cache` as the
+default cache root. Use `PlasMAAG --setup_env` to install it ahead of time.
+Rule-specific Conda environments are created as needed.
 
 ### Resources 
 
@@ -177,7 +225,18 @@ default_mem_gb: 50
 If these exceed the resources available they will be scaled down to match the hardware available. 
 
 ### Running using snakemake CLI directly 
-The pipeline can be run without using the CLI wrapper around snakemake. 
+Use `snakefile.smk` for all three input modes. The previous
+`snakefile_megahit.smk` entry point is also supported. To match the wrapper's
+restart and checksum settings with Snakemake 9.27.2, add
+`--rerun-incomplete --max-checksum-file-size 0` before `--config`.
+
+The standalone mapping Snakefile `snakefile_map_reads_to_contigs.smk` takes
+`contigs_file=<reference_path>` alongside `read_file` and `output_directory`.
+Use a separate output directory for this workflow. Its coverage-only companion
+uses the sample table and existing sorted BAMs. The standalone
+`snakefile_shir.smk` takes `protein_file=<input_path>` and optionally
+`fasta36=<executable_path>`. It looks for `fasta36` on PATH by default.
+
 For using snakemake refer to the snakemake documentation: <https://snakemake.readthedocs.io/en/stable/>
 
 #### Running from Reads using snakemake directly

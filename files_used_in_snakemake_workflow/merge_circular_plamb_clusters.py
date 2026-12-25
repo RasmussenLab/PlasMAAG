@@ -1,8 +1,6 @@
 import argparse
-import os
 
-import numpy as np
-from git_commit import get_git_commit
+from vamb.vambtools import read_clusters
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run n2v")
@@ -29,29 +27,18 @@ if __name__ == "__main__":
         help="Path were circular contigs will be dumped",
     )
 
-    ## Print git commit so we can debug
-    commit_hash = get_git_commit(os.path.abspath(__file__))
-    print("Git commit hash: " + commit_hash)
-
     # Parse the arguments
     args = parser.parse_args()
     print(args)
 
-    ## merge clusters
-    circular_contigs_arr = np.loadtxt(args.cls_circular, dtype=object,skiprows=1)
-    
-    if circular_contigs_arr.shape[0] == 0:
-        circular_contigs = set()
-    else:
-        circular_contigs = set(circular_contigs_arr[:, 1])
-    
-    cls_plamb_arr = np.loadtxt(args.cls_plamb, skiprows=1, dtype=object)
+    with open(args.cls_circular) as source:
+        circular_contigs = {c for group in read_clusters(source).values() for c in group}
 
-    with open(args.outcls, "w") as f:
-        f.write("%s\t%s\n" % ("clustername", "contigname"))
-        for c in circular_contigs:
-            f.write("%s_circ\t%s\n" % (c, c))
-        for cl, c in cls_plamb_arr:
-            if c in circular_contigs:
-                continue
-            f.write("%s\t%s\n" % (cl, c))
+    with open(args.cls_plamb) as source, open(args.outcls, "w") as out:
+        out.write("clustername\tcontigname\n")
+        for c in sorted(circular_contigs):
+            out.write(f"{c}_circ\t{c}\n")
+        next(source)  # header
+        for line in source:
+            if line.strip() and line.split()[1] not in circular_contigs:
+                out.write(line)

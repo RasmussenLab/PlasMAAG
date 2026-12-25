@@ -2,13 +2,11 @@ import argparse
 import os
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
-import numpy as np
 import pysam
-from git_commit import get_git_commit
 
 
 # Function to process a single BAM file
-def process_bam(bam_path, max_insert_len, memory_efficient):
+def process_bam(bam_path, max_insert_len, memory_efficient, save_reads=True):
     """
     This function parses a bam file, and identifies paired-end reads where each read mate maps to the end of the contig, within certain distance
 
@@ -75,109 +73,62 @@ def process_bam(bam_path, max_insert_len, memory_efficient):
                 mate_dist_5_prime + read_dist_3_prime <= max_insert_len
             ):
                 local_circular_contigs.add(reference_name)
-                if reference_name not in contig_reads_d.keys():
-                    contig_reads_d[reference_name] = []
-                contig_reads_d[reference_name].append(
-                    [
-                        read_start,
-                        mate_start,
-                        not read.is_reverse,
-                        read.mate_is_reverse,
-                    ]
-                )
-                if memory_efficient == True:
-                    continue
-
-                if reference_name not in allcontig_reads_d.keys():
-                    allcontig_reads_d[reference_name] = []
-                allcontig_reads_d[reference_name].append(
-                    [
-                        read_start,
-                        mate_start,
-                        not read.is_reverse,
-                        read.mate_is_reverse,
-                    ]
+                if save_reads:
+                    contig_reads_d.setdefault(reference_name, []).append(
+                        (
+                            read_start,
+                            mate_start,
+                            not read.is_reverse,
+                            read.mate_is_reverse,
+                        )
+                    )
+            if not memory_efficient:
+                allcontig_reads_d.setdefault(reference_name, []).append(
+                    (read_start, mate_start, not read.is_reverse, read.mate_is_reverse)
                 )
 
-            else:
-                if memory_efficient == True:
-                    continue
-                if reference_name not in allcontig_reads_d.keys():
-                    allcontig_reads_d[reference_name] = []
-                allcontig_reads_d[reference_name].append(
-                    [
-                        read_start,
-                        mate_start,
-                        not read.is_reverse,
-                        read.mate_is_reverse,
-                    ]
-                )
     return local_circular_contigs, contig_reads_d, allcontig_reads_d
 
 
 # Function to process all BAM files in parallel
-def process_all_bams_parallel(dir_bams, max_insert_len, memory_efficient):
-    """Parellelize the parsing of the bam files
-
-    Args:
-        dir_bams (str): Path that contains bam files from all samples.
-        max_insert_len (int): Max distance between the end of the contig and the read mapping position for it to be considered.
-        memory_efficient (bool): If True, do not store mapping positions for pairs of reads that are not on oposite ends of contigs.
-
-    Returns:
-        contig_reads_d: dictionary containing the reads and read position for circularized contigs.
-        allcontig_reads_d: dictionary containing the reads and read position for all contigs.
-    """
-    bam_files = [
-        os.path.join(dir_bams, f)
-        for f in os.listdir(dir_bams)
-        if "bam" in f and ".bai" not in f  # f.endswith("bam")
-    ]
+def process_all_bams_parallel(
+    bam_files, max_insert_len, memory_efficient, save_reads, threads
+):
+    """Process only the requested files and respect the scheduler's CPU allocation."""
+    circular_contigs = set()
     contig_reads_d = dict()
     allcontig_reads_d = dict()
 
-    with ProcessPoolExecutor() as executor:
-        futures = {
-            executor.submit(process_bam, bam, max_insert_len, memory_efficient): bam for bam in bam_files
-        }
-        for future in as_completed(futures):
-            bam = futures[future]
-            try:
-                (
-                    local_circular_contigs,
-                    contig_samplereads_d,
-                    allcontig_samplereads_d,
-                ) = future.result()
+    def merge(result):
+        local_contigs, local_reads, local_all = result
+        circular_contigs.update(local_contigs)
+        for name, reads in local_reads.items():
+            contig_reads_d.setdefault(name, []).extend(reads)
+        for name, reads in local_all.items():
+            allcontig_reads_d.setdefault(name, []).extend(reads)
 
-                # Update global sets with results from the parallel tasks
-                circular_contigs.update(local_circular_contigs)
-
-                # update contig_reads_d
-                for c in contig_samplereads_d.keys():
-                    if c not in contig_reads_d.keys():
-                        contig_reads_d[c] = contig_samplereads_d[c]
-                    else:
-                        contig_reads_d[c] += contig_samplereads_d[c]
-
-                # update allcontig_reads_d
-                for c in allcontig_samplereads_d.keys():
-                    if c not in allcontig_reads_d.keys():
-                        allcontig_reads_d[c] = allcontig_samplereads_d[c]
-                    else:
-                        allcontig_reads_d[c] += allcontig_samplereads_d[c]
-
-                print(f"{os.path.basename(bam)} completed")
-
-            except Exception as e:
-                print(f"Error processing {bam}: {e}")
-                raise e
-    return contig_reads_d, allcontig_reads_d
+    workers = min(threads, len(bam_files))
+    if workers == 1:
+        for bam in bam_files:
+            merge(process_bam(bam, max_insert_len, memory_efficient, save_reads))
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as executor:
+            futures = {
+                executor.submit(
+                    process_bam, bam, max_insert_len, memory_efficient, save_reads
+                )
+                for bam in bam_files
+            }
+            for future in as_completed(futures):
+                futures.remove(future)
+                merge(future.result())
+    return circular_contigs, contig_reads_d, allcontig_reads_d
 
 
 def save_circular_contig_clusters(circular_contigs, cl_f):
     with open(cl_f, "w") as f:
         f.write("%s\t%s\n" % ("clustername", "contigname"))
-        for c in circular_contigs:
+        for c in sorted(circular_contigs):
             f.write("%s_%s\t%s\n" % (c, "circ", c))
 
 
@@ -185,13 +136,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Extract circular contigs")
 
     # Add optional arguments with `--flags`
-    parser.add_argument(
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--bamfiles", nargs="+")
+    inputs.add_argument(
         "--dir_bams",
-        required=True,
         type=str,
         help="Path to the directory that contains the bam files.",
     )
 
+    parser.add_argument("--threads", type=int, default=1)
     parser.add_argument(
         "--max_insert",
         required=False,
@@ -215,25 +168,27 @@ if __name__ == "__main__":
     parser.add_argument(
         "--outallreads",
         type=str,
-        help="Path were contig-read information will be stored for all contigs.",    
+        help="Path were contig-read information will be stored for all contigs.",
     )
-
 
     # Parse the arguments
     args = parser.parse_args()
     print(args)
-    ## Print git commit so we can debug
-    commit_hash = get_git_commit(os.path.abspath(__file__))
-    print(f"Git commit hash: {commit_hash}")
-
-    max_insert_len = args.max_insert
-
-    plas_recov = set()
-    circular_contigs = set()  ## GLOBAL VARIABLE
-
-    # Run the parallel processing function
-    contig_reads_d, allcontig_reads_d = process_all_bams_parallel(
-        args.dir_bams, max_insert_len, memory_efficient=True if args.outallreads == None else False
+    bam_files = args.bamfiles
+    if args.dir_bams:
+        bam_files = sorted(
+            os.path.join(args.dir_bams, name)
+            for name in os.listdir(args.dir_bams)
+            if name.endswith((".bam", ".bam.sort"))
+        )
+    if not bam_files or args.threads < 1:
+        parser.error("At least one BAM file and one thread are required")
+    circular_contigs, contig_reads_d, allcontig_reads_d = process_all_bams_parallel(
+        bam_files,
+        args.max_insert,
+        memory_efficient=args.outallreads is None,
+        save_reads=args.outreads is not None,
+        threads=args.threads,
     )
     if args.outcls != None:
         save_circular_contig_clusters(circular_contigs, args.outcls)

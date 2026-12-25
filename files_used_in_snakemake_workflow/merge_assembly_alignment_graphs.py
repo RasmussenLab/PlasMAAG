@@ -1,13 +1,10 @@
-import os
 import pickle
 import time
 import gc
 
 
-import numpy as np
 import networkx as nx
 import argparse
-from git_commit import get_git_commit
 
 
 def merge_graphs(graphs_list):
@@ -83,10 +80,6 @@ if __name__ == "__main__":
     )
     # Parse the arguments
     args = parser.parse_args()
-
-    ## Print git commit so we can debug    
-    commit_hash = get_git_commit(os.path.abspath(__file__))
-    print(f"Git commit hash: {commit_hash}")
 
     print(args)
 

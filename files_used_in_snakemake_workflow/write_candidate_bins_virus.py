@@ -1,8 +1,7 @@
 import argparse
-import os
 
 from Bio import SeqIO
-from git_commit import get_git_commit
+from vamb.vambtools import read_clusters
 import gzip
 import numpy as np 
 from pathlib import Path
@@ -95,10 +94,6 @@ if __name__ == "__main__":
     )
 
     
-    ## Print git commit so we can debug
-    commit_hash = get_git_commit(os.path.abspath(__file__))
-    print("Git commit hash: " + commit_hash)
-
     # Parse the arguments
     args = parser.parse_args()
     print(args)
@@ -108,82 +103,25 @@ if __name__ == "__main__":
         contiglengths = composition["lengths"]
         c_len_d = {c: l for c, l in zip(contignames, contiglengths)}
 
-    # 
-    plcl_cs_d = { cl:set() for cl,c in np.loadtxt(args.cls_pl,dtype=object,skiprows=1)}
-    for cl,c in np.loadtxt(args.cls_pl,dtype=object,skiprows=1):
-        plcl_cs_d[cl].add(c)
-    # if plasmid are not split by sample, split them
-    for cl,cs in plcl_cs_d.items():
-        samples_in_cl = set([c.split("C")[0] for c in cs])
-        if len(samples_in_cl) > 1:
-            print("Splitting plasmid clusters by sample")
-            plcl_cs_d = split_clusters_by_sample(plcl_cs_d)
-            break
-    if args.composition is not None:
-        plcl_len_d = { cl:np.sum([ c_len_d[c] for c in cs]) for cl,cs in plcl_cs_d.items() }    
-    else:
-        plcl_len_d = { cl:np.sum([ int(c.split("length_")[1].split("_")[0]) for c in cs]) for cl,cs in plcl_cs_d.items() }
-    
-    c2plcl={ c:cl for cl,cs in plcl_cs_d.items() if plcl_len_d[cl] >= args.min_plas_len for c in cs}
-    pl_cs = set(c2plcl.keys())
-    
-    
-    orgcl_cs_d = { cl:set() for cl,c in np.loadtxt(args.cls_org,dtype=object,skiprows=1)}
-    for cl,c in np.loadtxt(
-        args.cls_org,dtype=object,skiprows=1):
-        orgcl_cs_d[cl].add(c)
-    # if organisms are not split by sample, split them
-    for cl,cs in orgcl_cs_d.items():
-        samples_in_cl = set([c.split("C")[0] for c in cs])
-        if len(samples_in_cl) > 1:
-            print("Splitting organism clusters by sample")
-            orgcl_cs_d = split_clusters_by_sample(orgcl_cs_d)
-            break
-
-    if args.composition is not None:
-        orgcl_len_d = { cl:np.sum([ c_len_d[c] for c in cs]) for cl,cs in orgcl_cs_d.items() }
-    else:
-        orgcl_len_d = { cl:np.sum([ int(c.split("length_")[1].split("_")[0]) for c in cs]) for cl,cs in orgcl_cs_d.items() }
-    c2orgcl={ c:cl for cl,cs in orgcl_cs_d.items() if orgcl_len_d[cl] >= args.min_org_len for c in cs}
-    org_cs = set(c2orgcl.keys())
-
-    vircl_cs_d = { cl:set() for cl,c in np.loadtxt(args.cls_vir,dtype=object,skiprows=1)}
-    for cl,c in np.loadtxt(
-        args.cls_vir,dtype=object,skiprows=1):
-        vircl_cs_d[cl].add(c)
-
-    # if phages are not split by sample, split them
-    for cl,cs in vircl_cs_d.items():
-        samples_in_cl = set([c.split("C")[0] for c in cs])
-        if len(samples_in_cl) > 1:
-            print("Splitting virus clusters by sample")
-            vircl_cs_d = split_clusters_by_sample(vircl_cs_d)
-            break
-
-
-    if args.composition is not None:
-        vircl_len_d = { cl:np.sum([ c_len_d[c] for c in cs]) for cl,cs in vircl_cs_d.items() }
-    else:
-        vircl_len_d = { cl:np.sum([ int(c.split("length_")[1].split("_")[0]) for c in cs]) for cl,cs in vircl_cs_d.items() }
-
-    c2vircl={ c:cl for cl,cs in vircl_cs_d.items() if vircl_len_d[cl] >= args.min_vir_len for c in cs}
-    vir_cs = set(c2vircl.keys())
-
-
-    # Precompute a single lookup: contig_name -> (bin_dir, bin_name)
+    # Stream each table once. A header-only table is a valid empty category.
     contig_to_bin = {}
-
-    # Fill in plasmids
-    for contig_name, bin_name in c2plcl.items():
-        contig_to_bin[contig_name] = ("candidate_plasmids", bin_name)
-
-    # Fill in genomes
-    for contig_name, bin_name in c2orgcl.items():
-        contig_to_bin[contig_name] = ("candidate_genomes", bin_name)
-
-    # Fill in viruses
-    for contig_name, bin_name in c2vircl.items():
-        contig_to_bin[contig_name] = ("candidate_virus", bin_name)
+    for table, directory, minimum in (
+        (args.cls_pl, "candidate_plasmids", args.min_plas_len),
+        (args.cls_org, "candidate_genomes", args.min_org_len),
+        (args.cls_vir, "candidate_virus", args.min_vir_len),
+    ):
+        with open(table) as handle:
+            clusters = read_clusters(handle)
+        if any(len({c.split("C")[0] for c in group}) > 1 for group in clusters.values()):
+            clusters = split_clusters_by_sample(clusters)
+        for name, group in clusters.items():
+            if args.composition is not None:
+                length = sum(int(c_len_d[c]) for c in group)
+            else:
+                length = sum(int(c.split("length_")[1].split("_")[0]) for c in group)
+            if length >= minimum:
+                for contig in group:
+                    contig_to_bin[contig] = (directory, name)
 
     outdir = Path(args.outdir)
 
@@ -195,6 +133,7 @@ if __name__ == "__main__":
 
     # LRU cache for file handles
     MAX_OPEN_FILES = 512  # tune based on your environment; keep well below OS limit
+    written = set()
     handles = OrderedDict()  # key: Path, value: open file object
 
     def get_handle(path: Path):
@@ -207,7 +146,8 @@ if __name__ == "__main__":
             return fh
 
         # Need to open a new handle
-        fh = path.open("a")
+        fh = path.open("a" if path in written else "w")
+        written.add(path)
         handles[path] = fh
         handles.move_to_end(path, last=True)
 
